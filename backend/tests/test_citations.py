@@ -16,6 +16,7 @@ from test_chat import FakeLLM, ask, conversation, events, final, use
 from test_spaces import admin, api, data_dir, external, new_space, person  # noqa: F401
 
 from app.chat.prompts import SqlPlan
+from app.rag import parsing
 from app.rag.parsing import Page, _slides, parse_pages
 
 PAGES = [
@@ -60,6 +61,39 @@ def test_a_pdf_is_read_page_by_page_with_its_own_numbers(tmp_path: Path) -> None
 
     assert [p.number for p in pages] == [1, 3]  # the blank page is skipped, not renumbered
     assert "Third page text." in pages[1].markdown
+
+
+def test_a_long_pdf_read_by_several_processes_comes_out_the_same(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "long.pdf"
+    path.write_bytes(make_pdf([f"Page {n} text." if n % 4 else "" for n in range(1, 11)]))
+    alone = parsing._scan_range(str(path), 1, None)
+    monkeypatch.setattr(parsing, "PARALLEL_MIN_PAGES", 1)
+    monkeypatch.setattr(parsing, "PARSE_WORKERS", 2)
+
+    shared = parsing._scan_pdf(path)
+
+    assert [page[0] for page in shared] == list(range(1, 11))  # every page, in order
+    assert shared == alone
+    assert [p.number for p in parse_pages(path)] == [1, 2, 3, 5, 6, 7, 9, 10]
+
+
+def test_a_pdf_is_still_read_when_the_extra_processes_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "long.pdf"
+    path.write_bytes(make_pdf(["First page text.", "Second page text."]))
+    alone = parsing._scan_range(str(path), 1, None)
+    monkeypatch.setattr(parsing, "PARALLEL_MIN_PAGES", 1)
+    monkeypatch.setattr(parsing, "PARSE_WORKERS", 2)
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(parsing, "ProcessPoolExecutor", refuse)
+
+    assert parsing._scan_pdf(path) == alone
 
 
 def test_a_deck_is_split_into_slides() -> None:

@@ -24,7 +24,11 @@ async def suggested_questions(session: AsyncSession, space_id: uuid.UUID) -> lis
     configured = await session.scalar(select(Space.suggested_questions).where(Space.id == space_id))
     rows = await session.scalars(
         select(KnowledgeItem.title)
-        .where(KnowledgeItem.space_id == space_id, KnowledgeItem.kind == "example_sql")
+        .where(
+            KnowledgeItem.space_id == space_id,
+            KnowledgeItem.kind == "example_sql",
+            KnowledgeItem.status == "active",
+        )
         .order_by(KnowledgeItem.trusted.desc(), KnowledgeItem.created_at)
     )
     questions = list(dict.fromkeys(title for title in rows if title))

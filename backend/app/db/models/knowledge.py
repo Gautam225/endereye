@@ -60,6 +60,7 @@ class KnowledgeItem(Base):
         CheckConstraint(
             "kind IN ('instruction', 'glossary', 'example_sql', 'clarification')", name="kind"
         ),
+        CheckConstraint("status IN ('active', 'suggested')", name="status"),
     )
     __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012
 
@@ -68,6 +69,9 @@ class KnowledgeItem(Base):
         ForeignKey("spaces.id", ondelete="CASCADE"), index=True
     )
     kind: Mapped[str] = mapped_column(String(16))
+    # 'suggested': an example someone who cannot edit proposed (created_by). It waits for an
+    # editor to approve it, and is not searchable, listed or shown to the AI until then.
+    status: Mapped[str] = mapped_column(String(12), default="active", server_default="active")
     # The question (example SQL), the term (glossary), or an optional short name (instruction)
     title: Mapped[str] = mapped_column(String(500), default="", server_default="")
     # The rule, the definition, or the SQL
@@ -76,6 +80,10 @@ class KnowledgeItem(Base):
     trusted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # Example SQL only: when it is especially relevant
     note: Mapped[str] = mapped_column(String(1000), default="", server_default="")
+    # Example SQL only: why it no longer runs on the space's data (a table or column it uses was
+    # removed or changed). Such an example is kept, but left out of the search index until fixed.
+    check_error: Mapped[str | None] = mapped_column(Text)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL")
     )
@@ -210,6 +218,13 @@ class Document(Base):
     # and pages that are pictures nothing could be read from.
     ocr_pages: Mapped[list[int]] = mapped_column(JSONB, default=list, server_default="[]")
     unread_pages: Mapped[list[int]] = mapped_column(JSONB, default=list, server_default="[]")
+    # Where the reading has got to while status is 'processing' (all empty otherwise): the stage
+    # ('reading', 'pictures' or 'indexing'), how far through it, and when the stage began (so the
+    # time left can be worked out).
+    progress_stage: Mapped[str | None] = mapped_column(String(16))
+    progress_done: Mapped[int | None] = mapped_column(Integer)
+    progress_total: Mapped[int | None] = mapped_column(Integer)
+    progress_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Set when the file was added in a chat: only that conversation can use it
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("conversations.id", ondelete="CASCADE"), index=True
@@ -222,6 +237,19 @@ class Document(Base):
     @property
     def mention(self) -> str:
         return mention_name(self.filename)
+
+    @property
+    def progress(self) -> dict[str, Any] | None:
+        """How far the reading has got, with the seconds left when that can be told yet (not in
+        the first twentieth of a stage: the first pages say too little about the pace)."""
+        if self.status != DocumentStatus.PROCESSING.value or self.progress_stage is None:
+            return None
+        done, total, started = self.progress_done, self.progress_total, self.progress_started_at
+        left = None
+        if done and total and started and done * 20 >= total:
+            elapsed = (datetime.now(started.tzinfo) - started).total_seconds()
+            left = max(0, round(elapsed * (total - done) / done))
+        return {"stage": self.progress_stage, "done": done, "total": total, "seconds_left": left}
 
 
 def mention_name(filename: str) -> str:

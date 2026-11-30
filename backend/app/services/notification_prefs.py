@@ -58,6 +58,13 @@ CATEGORIES: tuple[Category, ...] = (
         ("document_ready", "document_failed"),
     ),
     Category(
+        "examples",
+        "Your work",
+        "Example queries",
+        "When someone suggests an example query for a space you edit, or an editor reviews yours.",
+        ("example_suggested", "example_reviewed"),
+    ),
+    Category(
         "sharing",
         "Your work",
         "Shared chats",

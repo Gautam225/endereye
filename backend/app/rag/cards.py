@@ -77,6 +77,7 @@ class ItemInfo:
     body: str
     trusted: bool = False
     note: str = ""
+    broken: bool = False  # example SQL that no longer runs: not searchable until fixed
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +223,7 @@ def item_chunks(items: Iterable[ItemInfo], splitter: Splitter) -> list[ChunkSpec
                 splitter,
                 {"trigger": item.title, "ask": item.body},
             )
-        elif item.kind == "example_sql":
+        elif item.kind == "example_sql" and not item.broken:
             # What is embedded and matched is the question; the SQL travels in the metadata.
             text = f"{item.title}\n{item.note}".strip()
             meta = {"question": item.title, "sql": item.body, "trusted": item.trusted}

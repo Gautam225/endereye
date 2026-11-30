@@ -59,17 +59,51 @@ class KnowledgeUpdate(BaseModel):
     note: Note | None = None
 
 
+class SuggestionCreate(BaseModel):
+    """An example question with its SQL, proposed by someone who cannot edit the space."""
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    body: Body
+
+
+class SuggestionApprove(BaseModel):
+    """What an editor may change on the way to approving a suggestion."""
+
+    title: Annotated[
+        str | None, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+    ] = None
+    body: Body | None = None
+    note: Note | None = None
+    trusted: bool = False
+
+
+class SuggestionReject(BaseModel):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+
+
 class KnowledgeOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     kind: Kind
+    status: Literal["active", "suggested"] = "active"
     title: str
     body: str
     trusted: bool
     note: str
+    check_error: str | None = None  # example SQL that no longer runs: why (it is not used)
+    checked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class SuggestionOut(KnowledgeOut):
+    suggested_by: str | None = None  # their name, filled in by the list
+
+
+class RecheckOut(BaseModel):
+    checked: int  # example queries run again
+    broken: int  # of those, how many no longer run
 
 
 ExpressionType = Literal["measure", "filter", "dimension"]
@@ -190,6 +224,15 @@ class TestRunOut(BaseModel):
     tests: list[ExpressionTestOut]
 
 
+class DocumentProgress(BaseModel):
+    """Where the reading of a document has got to while its status is `processing`."""
+
+    stage: Literal["reading", "pictures", "indexing"]
+    done: int | None = None  # pages read (reading) or pictures read (pictures)
+    total: int | None = None  # None when the stage has no countable steps
+    seconds_left: int | None = None  # None until enough is done to tell
+
+
 class DocumentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -205,6 +248,7 @@ class DocumentOut(BaseModel):
     page_count: int | None = None
     ocr_pages: list[int] = []  # pages read from a picture: they may hold mistakes
     unread_pages: list[int] = []  # pages that are pictures nothing could be read from
+    progress: DocumentProgress | None = None  # only while processing
     parser: str
     created_at: datetime
     uploaded_by: str | None = None  # their name, filled in by the list

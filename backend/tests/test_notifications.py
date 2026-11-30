@@ -384,6 +384,7 @@ def test_everything_is_on_by_default_and_admins_see_two_more_groups(api: TestCli
         "alerts",
         "answers",
         "documents",
+        "examples",
         "sharing",
         "benchmarks",
         "access",

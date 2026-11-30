@@ -380,6 +380,9 @@ async def refresh(
         )
         await session.commit()
         await indexing.schema_changed(session, access.space.id, settings)
+        from app.services import knowledge  # here, not at the top: knowledge imports engines
+
+        await knowledge.recheck_examples_quietly(session, access.space.id, settings)
     return RefreshOut(
         applied=apply,
         tables=changes,

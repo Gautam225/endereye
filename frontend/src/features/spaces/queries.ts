@@ -26,6 +26,9 @@ import type {
   JoinInput,
   KnowledgeInput,
   KnowledgeItem,
+  KnowledgeSuggestion,
+  RecheckResult,
+  SuggestionApproval,
   Member,
   Person,
   QueryResult,
@@ -348,6 +351,7 @@ export function useDeleteJoin(spaceId: string) {
 const knowledge = (spaceId: string) => [...space(spaceId), "knowledge"] as const;
 const documents = (spaceId: string) => [...space(spaceId), "documents"] as const;
 const index = (spaceId: string) => [...space(spaceId), "index"] as const;
+const suggestions = (spaceId: string) => [...space(spaceId), "suggestions"] as const;
 
 export function useKnowledge(spaceId: string) {
   return useQuery({
@@ -379,6 +383,62 @@ export function useUpdateKnowledge(spaceId: string) {
   return useMutation({
     mutationFn: ({ id, change }: { id: string; change: Partial<KnowledgeInput> }) =>
       apiSend<KnowledgeItem>("PATCH", `/spaces/${spaceId}/knowledge/${id}`, change),
+    onSuccess: changed,
+  });
+}
+
+/** Examples people proposed, waiting for an editor (editors only: others get no list). */
+export function useSuggestions(spaceId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: suggestions(spaceId),
+    queryFn: () => apiGet<KnowledgeSuggestion[]>(`/spaces/${spaceId}/knowledge/suggestions`),
+    enabled,
+  });
+}
+
+/** Propose an example from an answer; an editor reviews it before the AI is shown it. */
+export function useSuggestExample(spaceId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { title: string; body: string }) =>
+      apiSend<KnowledgeItem>("POST", `/spaces/${spaceId}/knowledge/suggest`, input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: suggestions(spaceId) }),
+  });
+}
+
+export function useApproveSuggestion(spaceId: string) {
+  const changed = useKnowledgeChanged(spaceId, knowledge(spaceId), suggestions(spaceId));
+  return useMutation({
+    mutationFn: ({ id, change }: { id: string; change: SuggestionApproval }) =>
+      apiSend<KnowledgeItem>("POST", `/spaces/${spaceId}/knowledge/${id}/approve`, change),
+    onSuccess: changed,
+  });
+}
+
+export function useRejectSuggestion(spaceId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, reason }: { id: string; reason: string }) =>
+      apiSend<void>("POST", `/spaces/${spaceId}/knowledge/${id}/reject`, { reason }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: suggestions(spaceId) }),
+  });
+}
+
+/** The first rows a suggestion's SQL gives, run now for this editor (nothing is stored). */
+export function useSuggestionPreview(spaceId: string, id: string, enabled: boolean) {
+  return useQuery({
+    queryKey: [...suggestions(spaceId), id, "preview"],
+    queryFn: () => apiGet<QueryResult>(`/spaces/${spaceId}/knowledge/${id}/preview`),
+    enabled,
+    retry: false,
+  });
+}
+
+/** Run the example queries again; the ones that no longer run are marked. */
+export function useRecheckExamples(spaceId: string) {
+  const changed = useKnowledgeChanged(spaceId, knowledge(spaceId));
+  return useMutation({
+    mutationFn: () => apiSend<RecheckResult>("POST", `/spaces/${spaceId}/knowledge/recheck`),
     onSuccess: changed,
   });
 }

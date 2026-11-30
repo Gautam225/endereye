@@ -1,4 +1,4 @@
-import { BookOpen, Trash2 } from "lucide-react";
+import { BookOpen, Check, RefreshCw, Trash2, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
 
 import { Button } from "../../components/ui/Button";
@@ -10,14 +10,22 @@ import { Skeleton } from "../../components/ui/Skeleton";
 import { Badge } from "../../components/ui/Status";
 import { asApiError } from "../../lib/api";
 import { cn } from "../../lib/cn";
+import { timeAgo } from "../../lib/format";
 import {
   useCreateKnowledge,
   useDeleteKnowledge,
+  useApproveSuggestion,
   useKnowledge,
+  useRecheckExamples,
+  useRejectSuggestion,
+  useSuggestionPreview,
+  useSuggestions,
   useUpdateKnowledge,
 } from "./queries";
+import { brokenExamples, recheckSummary } from "./examples";
 import { ExpressionsCard } from "./ExpressionsCard";
-import type { KnowledgeItem, KnowledgeKind, Space } from "./types";
+import { ResultTable } from "./ResultTable";
+import type { KnowledgeItem, KnowledgeKind, KnowledgeSuggestion, Space } from "./types";
 
 const KINDS: Array<{ value: KnowledgeKind; label: string }> = [
   { value: "instruction", label: "Instruction" },
@@ -69,9 +77,212 @@ export function KnowledgeTab({ space }: { space: Space }) {
   const editor = space.my_role === "editor";
   return (
     <div className="space-y-5">
+      {editor && <SuggestionsCard spaceId={space.id} />}
       <ItemsCard spaceId={space.id} editor={editor} />
       <ExpressionsCard spaceId={space.id} editor={editor} />
     </div>
+  );
+}
+
+// ── Suggested examples (editors review what other people propose) ─────────────
+
+/** Examples people proposed from an answer. The AI is not shown one until an editor approves it. */
+function SuggestionsCard({ spaceId }: { spaceId: string }) {
+  const suggestions = useSuggestions(spaceId, true);
+  const waiting = suggestions.data ?? [];
+  if (waiting.length === 0) return null; // nothing to review: no card
+  return (
+    <Card>
+      <CardHeader
+        title={
+          <>
+            Suggested examples <Badge tone="accent">{waiting.length}</Badge>
+          </>
+        }
+        description="Proposed by people in this space. The AI is not shown a suggestion until you approve it; whoever suggested it is told what you decide."
+      />
+      <ul className="divide-y divide-border">
+        {waiting.map((item) => (
+          <SuggestionRow key={item.id} spaceId={spaceId} item={item} />
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+function SuggestionRow({ spaceId, item }: { spaceId: string; item: KnowledgeSuggestion }) {
+  const approve = useApproveSuggestion(spaceId);
+  const reject = useRejectSuggestion(spaceId);
+  const [mode, setMode] = useState<"idle" | "approve" | "reject">("idle");
+  const [showRows, setShowRows] = useState(false);
+  const preview = useSuggestionPreview(spaceId, item.id, showRows);
+  const [title, setTitle] = useState(item.title);
+  const [body, setBody] = useState(item.body);
+  const [note, setNote] = useState(item.note);
+  const [trusted, setTrusted] = useState(false);
+  const [reason, setReason] = useState("");
+  const failure = approve.error ?? reject.error;
+
+  function submitApproval(event: FormEvent) {
+    event.preventDefault();
+    if (!title.trim() || !body.trim()) return;
+    approve.mutate({
+      id: item.id,
+      change: { title: title.trim(), body: body.trim(), note: note.trim(), trusted },
+    });
+  }
+
+  function submitRejection(event: FormEvent) {
+    event.preventDefault();
+    if (reason.trim()) reject.mutate({ id: item.id, reason: reason.trim() });
+  }
+
+  return (
+    <li className="space-y-2 px-5 py-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">{item.title}</span>
+        <span className="shrink-0 text-[12.5px] text-subtle">
+          {item.suggested_by ? `Suggested by ${item.suggested_by}` : "Suggested"} ·{" "}
+          {timeAgo(item.created_at)}
+        </span>
+      </div>
+      <pre className="overflow-x-auto rounded-md bg-surface-2/60 px-3 py-2 font-mono text-[12.5px] whitespace-pre-wrap">
+        {item.body}
+      </pre>
+
+      {showRows && (
+        <div className="space-y-1.5">
+          {preview.isPending ? (
+            <Skeleton className="h-16" />
+          ) : preview.isError ? (
+            <Notice tone="warn" title="Could not run it">
+              {asApiError(preview.error).message}
+            </Notice>
+          ) : (
+            <>
+              <ResultTable columns={preview.data.columns} rows={preview.data.rows} />
+              <p className="text-[12.5px] text-subtle">
+                The first {preview.data.rows.length} rows, as you can see them. Nothing is saved.
+              </p>
+            </>
+          )}
+        </div>
+      )}
+
+      {mode === "approve" && (
+        <form
+          onSubmit={submitApproval}
+          noValidate
+          className="space-y-3 rounded-md border border-border bg-surface-2/40 p-3"
+        >
+          <TextField
+            label="Question, as a person would ask it"
+            maxLength={500}
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+          />
+          <div className="space-y-1.5">
+            <label htmlFor={`suggestion-sql-${item.id}`} className="block text-[13px] font-medium">
+              SQL
+            </label>
+            <BareTextArea
+              id={`suggestion-sql-${item.id}`}
+              rows={4}
+              maxLength={20_000}
+              spellCheck={false}
+              className="font-mono text-[13px]"
+              value={body}
+              onChange={(event) => setBody(event.target.value)}
+            />
+          </div>
+          <TextField
+            label="When it is especially relevant (optional)"
+            maxLength={1000}
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+          />
+          <label className="flex items-center gap-2 text-[13px] text-muted">
+            <input
+              type="checkbox"
+              checked={trusted}
+              onChange={(event) => setTrusted(event.target.checked)}
+              className="size-3.5 accent-[var(--color-accent)]"
+            />
+            I have verified this SQL (Trusted)
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setMode("idle")}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              variant="primary"
+              loading={approve.isPending}
+              disabled={!title.trim() || !body.trim()}
+            >
+              <Check aria-hidden />
+              Approve example
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {mode === "reject" && (
+        <form
+          onSubmit={submitRejection}
+          noValidate
+          className="space-y-3 rounded-md border border-border bg-surface-2/40 p-3"
+        >
+          <TextField
+            label="Why not? They will see this"
+            maxLength={300}
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+          />
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setMode("idle")}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              className="text-danger hover:bg-danger-soft"
+              loading={reject.isPending}
+              disabled={!reason.trim()}
+            >
+              <X aria-hidden />
+              Reject and tell them
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {mode === "idle" && (
+        <div className="flex flex-wrap gap-1">
+          <Button size="sm" variant="ghost" onClick={() => setShowRows((shown) => !shown)}>
+            {showRows ? "Hide rows" : "Preview rows"}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => setMode("approve")}>
+            Review and approve
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-danger hover:bg-danger-soft"
+            onClick={() => setMode("reject")}
+          >
+            Reject
+          </Button>
+        </div>
+      )}
+
+      {failure && (
+        <Notice tone="error" title="That didn't work">
+          {asApiError(failure).message}
+        </Notice>
+      )}
+    </li>
   );
 }
 
@@ -79,12 +290,50 @@ export function KnowledgeTab({ space }: { space: Space }) {
 
 function ItemsCard({ spaceId, editor }: { spaceId: string; editor: boolean }) {
   const items = useKnowledge(spaceId);
+  const recheck = useRecheckExamples(spaceId);
+  const broken = brokenExamples(items.data ?? []);
+  const hasExamples = (items.data ?? []).some((item) => item.kind === "example_sql");
   return (
     <Card>
       <CardHeader
         title="Instructions, glossary and examples"
-        description="Short rules, business terms, and example questions with the SQL that answers them. Example SQL is checked against this space's tables."
+        description="Short rules, business terms, and example questions with the SQL that answers them. Example SQL is checked against this space's tables, and again when they change."
+        aside={
+          editor &&
+          hasExamples && (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={recheck.isPending}
+              onClick={() => recheck.mutate()}
+              title="Run every example query again on this space's data"
+            >
+              <RefreshCw aria-hidden />
+              Re-check examples
+            </Button>
+          )
+        }
       />
+      {recheck.isSuccess && (
+        <p role="status" className="border-b border-border px-5 py-2.5 text-[13px] text-muted">
+          {recheckSummary(recheck.data)}
+        </p>
+      )}
+      {recheck.isError && (
+        <Notice tone="error" title="Could not re-check the examples" className="m-5">
+          {asApiError(recheck.error).message}
+        </Notice>
+      )}
+      {broken > 0 && (
+        <Notice
+          tone="warn"
+          title={`${broken} example ${broken === 1 ? "query needs" : "queries need"} fixing`}
+          className="m-5"
+        >
+          A table or column they use was removed or changed. They are not shown to the AI until you
+          edit or remove them, or add the table back and re-check.
+        </Notice>
+      )}
       {editor && <AddItem spaceId={spaceId} />}
       {items.isPending ? (
         <Skeleton className="m-5 h-12" />
@@ -228,7 +477,8 @@ function ItemRow({
     <li className="space-y-1.5 px-5 py-3">
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={sql ? "accent" : "neutral"}>{KIND_LABEL[item.kind]}</Badge>
-        {item.trusted && <Badge tone="ok">Trusted</Badge>}
+        {item.trusted && !item.check_error && <Badge tone="ok">Trusted</Badge>}
+        {item.check_error && <Badge tone="warn">Needs fixing</Badge>}
         <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
           {item.title || item.body}
         </span>
@@ -249,7 +499,7 @@ function ItemRow({
             </div>
           ) : (
             <div className="flex shrink-0 items-center gap-1">
-              {sql && (
+              {sql && !item.check_error && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -281,6 +531,11 @@ function ItemRow({
         </pre>
       )}
       {item.note && <p className="text-[12.5px] text-subtle">{item.note}</p>}
+      {item.check_error && (
+        <Notice tone="warn" title="This SQL no longer runs, so the AI is not shown it">
+          {item.check_error}
+        </Notice>
+      )}
       {failure && (
         <Notice tone="error" title="That didn't work">
           {asApiError(failure).message}

@@ -28,10 +28,16 @@ from app.schemas.knowledge import (
     KnowledgeOut,
     KnowledgeUpdate,
     RebuildOut,
+    RecheckOut,
     RestoreRequest,
     SearchOut,
+    SuggestionApprove,
+    SuggestionCreate,
+    SuggestionOut,
+    SuggestionReject,
     TestRunOut,
 )
+from app.schemas.spaces import QueryResultOut
 from app.services import expressions, spaces
 from app.services import knowledge as service
 
@@ -65,6 +71,84 @@ async def create_item(
     return KnowledgeOut.model_validate(
         await service.create_item(session, access, user, body, settings)
     )
+
+
+@router.post("/knowledge/suggest", response_model=KnowledgeOut, status_code=status.HTTP_201_CREATED)
+async def suggest_example(
+    space_id: uuid.UUID,
+    body: SuggestionCreate,
+    user: CurrentUser,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> KnowledgeOut:
+    """Propose an example question with its SQL. Anyone who can ask in the space may; an editor
+    reviews it before the AI is shown it."""
+    access = await spaces.get_access(session, user, space_id)
+    return KnowledgeOut.model_validate(
+        await service.suggest_example(session, access, user, body, settings)
+    )
+
+
+@router.get("/knowledge/suggestions", response_model=list[SuggestionOut])
+async def list_suggestions(
+    space_id: uuid.UUID, user: CurrentUser, session: SessionDep
+) -> list[SuggestionOut]:
+    access = await spaces.get_access(session, user, space_id, edit=True)
+    return [
+        SuggestionOut.model_validate(item).model_copy(update={"suggested_by": name})
+        for item, name in await service.list_suggestions(session, access.space.id)
+    ]
+
+
+@router.get("/knowledge/{item_id}/preview", response_model=QueryResultOut)
+async def preview_suggestion(
+    space_id: uuid.UUID,
+    item_id: uuid.UUID,
+    user: CurrentUser,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> QueryResultOut:
+    """The first rows a suggestion's SQL gives, as the editor asking may see them."""
+    access = await spaces.get_access(session, user, space_id, edit=True)
+    return await service.preview_suggestion(session, access, item_id, settings)
+
+
+@router.post("/knowledge/{item_id}/approve", response_model=KnowledgeOut)
+async def approve_suggestion(
+    space_id: uuid.UUID,
+    item_id: uuid.UUID,
+    body: SuggestionApprove,
+    user: CurrentUser,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> KnowledgeOut:
+    access = await spaces.get_access(session, user, space_id, edit=True)
+    return KnowledgeOut.model_validate(
+        await service.approve_suggestion(session, access, item_id, body, settings)
+    )
+
+
+@router.post("/knowledge/{item_id}/reject", status_code=NO_CONTENT)
+async def reject_suggestion(
+    space_id: uuid.UUID,
+    item_id: uuid.UUID,
+    body: SuggestionReject,
+    user: CurrentUser,
+    session: SessionDep,
+) -> Response:
+    access = await spaces.get_access(session, user, space_id, edit=True)
+    await service.reject_suggestion(session, access, item_id, body.reason)
+    return Response(status_code=NO_CONTENT)
+
+
+@router.post("/knowledge/recheck", response_model=RecheckOut)
+async def recheck_examples(
+    space_id: uuid.UUID, user: CurrentUser, session: SessionDep, settings: SettingsDep
+) -> RecheckOut:
+    """Run the example queries again on the space's data. Ones that no longer run are marked and
+    left out of what the AI is shown, until they are fixed."""
+    access = await spaces.get_access(session, user, space_id, edit=True)
+    return await service.recheck_examples(session, access.space.id, settings)
 
 
 @router.patch("/knowledge/{item_id}", response_model=KnowledgeOut)

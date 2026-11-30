@@ -6,7 +6,9 @@ stages; the AI will use the same retrieval from Step 7.
 
 import asyncio
 import functools
+import logging
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
@@ -15,8 +17,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.errors import AppError, NotFoundError
-from app.db.models import Chunk, Document, DocumentStatus, KnowledgeItem, User
+from app.core.errors import AppError, ConflictError, NotFoundError
+from app.db.models import Chunk, Document, DocumentStatus, KnowledgeItem, SpaceMember, User
 from app.engine.duckdb_engine import QueryFailedError
 from app.rag import retrieval
 from app.rag.parsing import DOCUMENT_TYPES
@@ -26,11 +28,17 @@ from app.schemas.knowledge import (
     KnowledgeUpdate,
     PassageOut,
     RebuildOut,
+    RecheckOut,
     SearchHit,
     SearchOut,
+    SuggestionApprove,
+    SuggestionCreate,
 )
+from app.schemas.spaces import QueryResultOut
 from app.services import engines, indexing, notifications
-from app.services.spaces import SpaceAccess, save_upload, space_folder
+from app.services.spaces import SpaceAccess, run_sql, save_upload, space_folder
+
+logger = logging.getLogger(__name__)
 
 SNIPPET_CHARS = 240
 
@@ -41,7 +49,9 @@ SNIPPET_CHARS = 240
 async def list_items(
     session: AsyncSession, space_id: uuid.UUID, kind: str | None = None
 ) -> list[KnowledgeItem]:
-    query = select(KnowledgeItem).where(KnowledgeItem.space_id == space_id)
+    query = select(KnowledgeItem).where(
+        KnowledgeItem.space_id == space_id, KnowledgeItem.status == "active"
+    )
     if kind:
         query = query.where(KnowledgeItem.kind == kind)
     return list(await session.scalars(query.order_by(KnowledgeItem.created_at)))
@@ -89,6 +99,7 @@ async def create_item(
         body=data.body,
         trusted=data.trusted,
         note=data.note,
+        checked_at=datetime.now(UTC) if data.kind == "example_sql" else None,
         created_by=user.id,
     )
     session.add(item)
@@ -115,10 +126,226 @@ async def update_item(
         raise AppError("Only example SQL can be trusted or have guidance.", code="validation_error")
     if item.kind == "example_sql":
         await _check_sql(session, access.space.id, body, settings)
+        item.check_error, item.checked_at = (
+            None,
+            datetime.now(UTC),
+        )  # it runs: any old problem is fixed
     item.title, item.body, item.trusted, item.note = title, body, trusted, note
     await session.commit()
     await indexing.items_changed(session, access.space.id, settings)
     return item
+
+
+async def recheck_examples(
+    session: AsyncSession, space_id: uuid.UUID, settings: Settings
+) -> RecheckOut:
+    """Run every example query again. One that no longer runs (a table or column it uses was
+    removed or changed) is marked with the reason and left out of the search index, so it stops
+    teaching the AI something that fails; one that runs again is put back. An example that cannot
+    be tried at all (the database could not be reached) keeps its last result."""
+    items = list(
+        await session.scalars(
+            select(KnowledgeItem).where(
+                KnowledgeItem.space_id == space_id,
+                KnowledgeItem.kind == "example_sql",
+                KnowledgeItem.status == "active",
+            )
+        )
+    )
+    checked = broken = 0
+    changed = False
+    for item in items:
+        try:
+            await _check_sql(session, space_id, item.body, settings)
+            error = None
+        except AppError as exc:
+            error = exc.message
+        except Exception:
+            logger.warning("Could not re-check example %s", item.id, exc_info=True)
+            continue
+        checked += 1
+        broken += error is not None
+        changed = changed or (error is None) != (item.check_error is None)
+        item.check_error, item.checked_at = error, datetime.now(UTC)
+    await session.commit()
+    if changed:
+        await indexing.items_changed(session, space_id, settings)
+    return RecheckOut(checked=checked, broken=broken)
+
+
+# ── Suggested examples (proposed by people who cannot edit, approved by editors) ──────────
+
+
+def _same_sql(a: str, b: str) -> bool:
+    """The rule chat.context.normalise_sql uses: case, spacing and a last ';' do not matter."""
+    return " ".join(a.strip().rstrip(";").lower().split()) == " ".join(
+        b.strip().rstrip(";").lower().split()
+    )
+
+
+async def _editors_of(session: AsyncSession, space_id: uuid.UUID) -> list[uuid.UUID]:
+    rows = await session.scalars(
+        select(SpaceMember.user_id).where(
+            SpaceMember.space_id == space_id, SpaceMember.role == "editor"
+        )
+    )
+    return list(rows)
+
+
+async def list_suggestions(
+    session: AsyncSession, space_id: uuid.UUID
+) -> list[tuple[KnowledgeItem, str | None]]:
+    """Waiting suggestions, oldest first, each with the name of who suggested it."""
+    items = list(
+        await session.scalars(
+            select(KnowledgeItem)
+            .where(KnowledgeItem.space_id == space_id, KnowledgeItem.status == "suggested")
+            .order_by(KnowledgeItem.created_at)
+        )
+    )
+    ids = {i.created_by for i in items if i.created_by}
+    names: dict[uuid.UUID, str] = {}
+    if ids:
+        rows = await session.execute(select(User.id, User.full_name).where(User.id.in_(ids)))
+        names = {user_id: name for user_id, name in rows.all()}
+    return [(item, names.get(item.created_by) if item.created_by else None) for item in items]
+
+
+async def suggest_example(
+    session: AsyncSession,
+    access: SpaceAccess,
+    user: User,
+    data: SuggestionCreate,
+    settings: Settings,
+) -> KnowledgeItem:
+    """Anyone who can ask in the space may propose an example. It must run on the space's data
+    and not repeat one that is already there or waiting; it then waits for an editor."""
+    await _check_sql(session, access.space.id, data.body, settings)
+    known = await session.scalars(
+        select(KnowledgeItem.body).where(
+            KnowledgeItem.space_id == access.space.id, KnowledgeItem.kind == "example_sql"
+        )
+    )
+    if any(_same_sql(body, data.body) for body in known):
+        raise ConflictError(
+            "This query is already an example here, or is waiting for an editor.",
+            code="duplicate_example",
+        )
+    item = KnowledgeItem(
+        space_id=access.space.id,
+        kind="example_sql",
+        status="suggested",
+        title=data.title,
+        body=data.body,
+        trusted=False,
+        checked_at=datetime.now(UTC),
+        created_by=user.id,
+    )
+    session.add(item)
+    await session.commit()
+    await notifications.notify(
+        session,
+        [editor for editor in await _editors_of(session, access.space.id) if editor != user.id],
+        kind="example_suggested",
+        level="info",
+        title=f"{user.full_name} suggested an example in {access.space.name}",
+        body=data.title[:300],
+        link=f"/spaces/{access.space.id}?tab=knowledge",
+        dedupe_key=f"example_suggested:{access.space.id}",
+        dedupe_minutes=10,  # a burst of suggestions is one nudge, not many
+    )
+    return item
+
+
+async def _get_suggestion(
+    session: AsyncSession, access: SpaceAccess, item_id: uuid.UUID
+) -> KnowledgeItem:
+    item = await _get_item(session, access, item_id)
+    if item.status != "suggested":
+        raise NotFoundError("That suggestion does not exist (it may already have been reviewed).")
+    return item
+
+
+async def preview_suggestion(
+    session: AsyncSession,
+    access: SpaceAccess,
+    item_id: uuid.UUID,
+    settings: Settings,
+    rows: int = 10,
+) -> QueryResultOut:
+    """The first rows the suggested SQL gives, as this editor may see them: run now, under their
+    own access rules, and never stored (the person who suggested it may see more than they do)."""
+    item = await _get_suggestion(session, access, item_id)
+    result = await run_sql(session, access, item.body, settings)
+    shown = result.rows[:rows]
+    return result.model_copy(
+        update={"rows": shown, "truncated": result.truncated or len(shown) < len(result.rows)}
+    )
+
+
+async def approve_suggestion(
+    session: AsyncSession,
+    access: SpaceAccess,
+    item_id: uuid.UUID,
+    data: SuggestionApprove,
+    settings: Settings,
+) -> KnowledgeItem:
+    """The suggestion becomes an ordinary example (searchable, shown to the AI), optionally edited
+    first and marked Trusted. The SQL is checked again: the data may have changed since."""
+    item = await _get_suggestion(session, access, item_id)
+    title = item.title if data.title is None else data.title
+    body = item.body if data.body is None else data.body
+    note = item.note if data.note is None else data.note
+    await _check_sql(session, access.space.id, body, settings)
+    item.title, item.body, item.note = title, body, note
+    item.trusted, item.status = data.trusted, "active"
+    item.check_error, item.checked_at = None, datetime.now(UTC)
+    suggester, question = item.created_by, item.title
+    await session.commit()
+    await indexing.items_changed(session, access.space.id, settings)
+    await notifications.notify(
+        session,
+        [suggester],
+        kind="example_reviewed",
+        level="success",
+        title="Your example was approved",
+        body=f"“{question[:200]}” is now an example in {access.space.name}.",
+        link=f"/spaces/{access.space.id}?tab=knowledge",
+    )
+    return item
+
+
+async def reject_suggestion(
+    session: AsyncSession,
+    access: SpaceAccess,
+    item_id: uuid.UUID,
+    reason: str,
+) -> None:
+    """The suggestion is removed and the person who made it is told why."""
+    item = await _get_suggestion(session, access, item_id)
+    suggester, question = item.created_by, item.title
+    await session.delete(item)
+    await session.commit()
+    await notifications.notify(
+        session,
+        [suggester],
+        kind="example_reviewed",
+        level="warning",
+        title="Your example was not added",
+        body=f"“{question[:120]}”: {reason}",
+        link=f"/spaces/{access.space.id}",
+    )
+
+
+async def recheck_examples_quietly(
+    session: AsyncSession, space_id: uuid.UUID, settings: Settings
+) -> None:
+    """After the space's tables change: never fails the change that caused it."""
+    try:
+        await recheck_examples(session, space_id, settings)
+    except Exception:
+        await session.rollback()
+        logger.exception("Could not re-check the example queries")
 
 
 async def delete_item(

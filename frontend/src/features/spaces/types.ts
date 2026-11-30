@@ -243,14 +243,39 @@ export interface ExpressionInput {
 export interface KnowledgeItem {
   id: string;
   kind: KnowledgeKind;
+  /** `suggested`: proposed by someone who cannot edit, waiting for an editor. */
+  status: "active" | "suggested";
   /** The question (example SQL), the term (glossary), or an optional short name. */
   title: string;
   /** The rule, the definition, or the SQL. */
   body: string;
   trusted: boolean;
   note: string;
+  /** Example SQL that no longer runs: why. It is left out of what the AI is shown. */
+  check_error: string | null;
+  checked_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** An example someone proposed, waiting for an editor to approve or reject it. */
+export interface KnowledgeSuggestion extends KnowledgeItem {
+  /** The name of the person who suggested it. */
+  suggested_by: string | null;
+}
+
+export interface SuggestionApproval {
+  title?: string;
+  body?: string;
+  note?: string;
+  trusted: boolean;
+}
+
+export interface RecheckResult {
+  /** Example queries run again. */
+  checked: number;
+  /** Of those, how many no longer run. */
+  broken: number;
 }
 
 export interface KnowledgeInput {
@@ -259,6 +284,17 @@ export interface KnowledgeInput {
   body: string;
   trusted?: boolean;
   note?: string;
+}
+
+/** Where the reading of a document has got to, while it is `processing`. */
+export interface DocumentProgress {
+  stage: "reading" | "pictures" | "indexing";
+  /** Pages read (reading) or charts and scans read (pictures). */
+  done: number | null;
+  /** Null when the stage has no steps to count. */
+  total: number | null;
+  /** Null until enough is done to tell. */
+  seconds_left: number | null;
 }
 
 export interface DocumentInfo {
@@ -279,6 +315,8 @@ export interface DocumentInfo {
   ocr_pages: number[];
   /** Pages that are pictures nothing could be read from. */
   unread_pages: number[];
+  /** How far the reading has got; null once it is done (or before it has started). */
+  progress: DocumentProgress | null;
   parser: string;
   created_at: string;
   uploaded_by: string | null;

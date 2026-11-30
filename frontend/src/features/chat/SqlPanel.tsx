@@ -6,7 +6,7 @@ import { BareTextArea, TextField } from "../../components/ui/Field";
 import { Notice } from "../../components/ui/Notice";
 import { asApiError } from "../../lib/api";
 import { milliseconds, plural } from "../../lib/format";
-import { useCreateKnowledge, useRunQuery } from "../spaces/queries";
+import { useCreateKnowledge, useRunQuery, useSuggestExample } from "../spaces/queries";
 import { ResultTable } from "../spaces/ResultTable";
 import { VerifiedBadge } from "./VerifiedBadge";
 
@@ -156,6 +156,7 @@ export function SaveExample({
   sql,
   initiallyTrusted = false,
   label = "Save as an example",
+  suggest = false,
 }: {
   spaceId: string;
   question: string;
@@ -163,18 +164,24 @@ export function SaveExample({
   /** Offered from a good answer: the box to mark it Trusted starts ticked. */
   initiallyTrusted?: boolean;
   label?: string;
+  /** For people who cannot edit: the example goes to an editor for review instead of being saved. */
+  suggest?: boolean;
 }) {
   const create = useCreateKnowledge(spaceId);
+  const propose = useSuggestExample(spaceId);
+  const saving = suggest ? propose : create;
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState(question);
   const [trusted, setTrusted] = useState(initiallyTrusted);
-  const error = create.error ? asApiError(create.error).message : null;
+  const error = saving.error ? asApiError(saving.error).message : null;
 
-  if (create.isSuccess) {
+  if (saving.isSuccess) {
     return (
       <p role="status" className="flex items-center gap-2 text-[13px] text-muted">
         <Check aria-hidden className="size-4 text-success" />
-        Saved as an example{trusted ? " and marked Trusted" : ""}.
+        {suggest
+          ? "Sent to the editors to review. You will be told what they decide."
+          : `Saved as an example${trusted ? " and marked Trusted" : ""}.`}
       </p>
     );
   }
@@ -189,8 +196,9 @@ export function SaveExample({
   return (
     <div className="space-y-3 rounded-md border border-border bg-surface-2/40 p-3">
       <p className="text-[13px] text-muted">
-        Save this question with the SQL above, so similar questions are answered the same way. Only
-        mark it Trusted after you have checked the result.
+        {suggest
+          ? "Suggest this question with the SQL above. An editor checks it before the AI is shown it, so similar questions can be answered the same way."
+          : "Save this question with the SQL above, so similar questions are answered the same way. Only mark it Trusted after you have checked the result."}
       </p>
       {error && (
         <Notice tone="error" title="Not saved">
@@ -203,15 +211,17 @@ export function SaveExample({
         value={title}
         onChange={(event) => setTitle(event.target.value)}
       />
-      <label className="flex items-center gap-2 text-[13px] text-muted">
-        <input
-          type="checkbox"
-          checked={trusted}
-          onChange={(event) => setTrusted(event.target.checked)}
-          className="size-3.5 accent-[var(--color-accent)]"
-        />
-        I have verified this SQL (Trusted)
-      </label>
+      {!suggest && (
+        <label className="flex items-center gap-2 text-[13px] text-muted">
+          <input
+            type="checkbox"
+            checked={trusted}
+            onChange={(event) => setTrusted(event.target.checked)}
+            className="size-3.5 accent-[var(--color-accent)]"
+          />
+          I have verified this SQL (Trusted)
+        </label>
+      )}
       <div className="flex justify-end gap-2">
         <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>
           Cancel
@@ -219,13 +229,15 @@ export function SaveExample({
         <Button
           size="sm"
           variant="primary"
-          loading={create.isPending}
+          loading={saving.isPending}
           disabled={!title.trim()}
           onClick={() =>
-            create.mutate({ kind: "example_sql", title: title.trim(), body: sql, trusted })
+            suggest
+              ? propose.mutate({ title: title.trim(), body: sql })
+              : create.mutate({ kind: "example_sql", title: title.trim(), body: sql, trusted })
           }
         >
-          Save example
+          {suggest ? "Send suggestion" : "Save example"}
         </Button>
       </div>
     </div>

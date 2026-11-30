@@ -5,11 +5,14 @@ content did not change keep their vectors, and only new or changed ones are embe
 document is parsed and chunked once, when it is added (or when the index is rebuilt).
 """
 
+import asyncio
+import contextlib
 import functools
 import logging
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,7 +35,7 @@ from app.rag.cards import ChunkSpec
 from app.rag.chunking import Splitter
 from app.rag.models import Embedder, ModelConfig, Reranker, get_embedder, get_reranker
 from app.rag.ocr import OcrOptions
-from app.rag.parsing import read_document
+from app.rag.parsing import Progress, read_document
 from app.services.spaces import in_thread
 
 logger = logging.getLogger(__name__)
@@ -233,10 +236,15 @@ async def reindex_items(
     embedder = await load_embedder(settings)
     items = await session.scalars(
         select(KnowledgeItem)
-        .where(KnowledgeItem.space_id == space_id)
+        .where(KnowledgeItem.space_id == space_id, KnowledgeItem.status == "active")
         .order_by(KnowledgeItem.created_at)
     )
-    infos = [cards.ItemInfo(str(i.id), i.kind, i.title, i.body, i.trusted, i.note) for i in items]
+    infos = [
+        cards.ItemInfo(
+            str(i.id), i.kind, i.title, i.body, i.trusted, i.note, i.check_error is not None
+        )
+        for i in items
+    ]
     splitter = make_splitter(embedder, settings)
     expressions = await session.scalars(
         select(SqlExpression)
@@ -260,11 +268,76 @@ async def reindex_items(
     return await sync_chunks(session, space_id, specs, types=ITEM_TYPES, embedder=embedder)
 
 
+PROGRESS_SAVE_SECONDS = 1.5  # about as often as the library asks (see documentsPollInterval)
+
+
+async def _publish_progress(
+    bind: Any, document_id: uuid.UUID, progress: Progress, every: float
+) -> None:
+    """Save how far the reading has got, now and every little while, until cancelled. It uses its
+    own session (the indexing one is busy) and never fails the indexing: a missed save only means
+    the library shows slightly old progress."""
+    last = None
+    while True:
+        state = progress.snapshot()
+        if state[0] is not None and state != last:
+            stage, done, total, started = state
+            try:
+                async with AsyncSession(bind, expire_on_commit=False) as own:
+                    await own.execute(
+                        update(Document)
+                        .where(
+                            Document.id == document_id,
+                            Document.status == DocumentStatus.PROCESSING.value,
+                        )
+                        .values(
+                            progress_stage=stage,
+                            progress_done=done,
+                            progress_total=total,
+                            progress_started_at=started,
+                        )
+                    )
+                    await own.commit()
+                last = state
+            except Exception:
+                logger.debug("Could not save the reading progress", exc_info=True)
+        await asyncio.sleep(every)
+
+
+async def _stop_publishing(task: asyncio.Task) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _clear_progress(session: AsyncSession, document_id: uuid.UUID) -> None:
+    """An explicit UPDATE: the loaded document never saw the saved progress, so setting its
+    attributes to None would change nothing as far as the session can tell. It takes the id, not
+    the document: after a rollback the document is expired and reading it would hit the database
+    from async code."""
+    await session.execute(
+        update(Document)
+        .where(Document.id == document_id)
+        .values(
+            progress_stage=None,
+            progress_done=None,
+            progress_total=None,
+            progress_started_at=None,
+        )
+    )
+
+
 async def index_document(
     session: AsyncSession, document: Document, settings: Settings
 ) -> SyncCounts:
-    """Parse a stored document into Markdown, chunk it, and index it. Marks failure on it."""
+    """Parse a stored document into Markdown, chunk it, and index it. Marks failure on it. While
+    it works, how far it has got is saved on the document for the library to show."""
     embedder = await load_embedder(settings)
+    document_id = document.id  # read now: a rollback below expires the document
+    progress = Progress()
+    publisher = asyncio.create_task(
+        _publish_progress(session.bind, document_id, progress, PROGRESS_SAVE_SECONDS)
+    )
     try:
         reading = await in_thread(
             read_document,
@@ -272,8 +345,10 @@ async def index_document(
             document.parser,
             document.filename,
             OcrOptions(settings.document_ocr, settings.document_ocr_max_pages),
+            progress,
         )
         pages = reading.pages
+        progress.begin("indexing")
         specs = cards.document_chunks(
             str(document.id),
             document.title,
@@ -291,15 +366,20 @@ async def index_document(
             conversation_id=document.conversation_id,
         )
     except Exception as exc:
+        await _stop_publishing(publisher)
         await session.rollback()
         document.status = DocumentStatus.FAILED.value
         document.error = str(exc)[:1000] or type(exc).__name__
         document.chunk_count = 0
+        await _clear_progress(session, document_id)
         await session.commit()
         logger.warning("Could not index document %s: %s", document.filename, exc)
         return SyncCounts()
+    finally:
+        await _stop_publishing(publisher)  # (again, harmless, when it already stopped above)
     document.status = DocumentStatus.READY.value
     document.error = None
+    await _clear_progress(session, document_id)
     document.chunk_count = len(specs)
     numbers = [p.number for p in pages if p.number is not None]
     document.page_count = max(numbers) if numbers else None

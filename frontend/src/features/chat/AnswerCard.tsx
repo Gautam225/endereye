@@ -212,6 +212,24 @@ export function AnswerCard({
           </div>
         )}
 
+      {!editor &&
+        !readOnly &&
+        !running &&
+        view.status === "ok" &&
+        view.sql &&
+        !view.trusted &&
+        view.steps.length === 0 && (
+          <div data-no-print>
+            <SaveExample
+              suggest
+              spaceId={spaceId}
+              question={view.question}
+              sql={view.sql}
+              label="Suggest as an example"
+            />
+          </div>
+        )}
+
       {!running && !readOnly && view.messageId && view.status !== "cancelled" && (
         <div data-no-print className="flex flex-wrap items-start gap-2">
           <FeedbackRow

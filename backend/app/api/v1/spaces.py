@@ -23,6 +23,7 @@ from app.schemas.spaces import (
     TableOut,
 )
 from app.services import indexing
+from app.services import knowledge as knowledge_service
 from app.services import metadata as metadata_service
 from app.services import spaces as service
 
@@ -143,6 +144,7 @@ async def upload_table(
     access = await service.get_access(session, user, space_id, edit=True)
     table = await service.add_upload(session, access, user, file, name or None, settings)
     await metadata_service.profile_quietly(session, table, settings)
+    await knowledge_service.recheck_examples_quietly(session, space_id, settings)
     return TableOut.model_validate(table)
 
 
@@ -158,6 +160,7 @@ async def add_delta_table(
     access = await service.get_access(session, user, space_id, edit=True)
     table = await service.add_delta(session, access, user, body, settings)
     await metadata_service.profile_quietly(session, table, settings)
+    await knowledge_service.recheck_examples_quietly(session, space_id, settings)
     return TableOut.model_validate(table)
 
 
@@ -172,6 +175,7 @@ async def delete_table(
     access = await service.get_access(session, user, space_id, edit=True)
     await service.delete_table(session, access, table_id)
     await indexing.schema_changed(session, space_id, settings)
+    await knowledge_service.recheck_examples_quietly(session, space_id, settings)
     return Response(status_code=NO_CONTENT)
 
 

@@ -32,6 +32,7 @@ import {
   useRereadDocument,
   useUploadDocument,
 } from "./queries";
+import { describeProgress } from "./documents";
 import { needsReread, pagesText } from "./library";
 import type { DocumentInfo, Space } from "./types";
 
@@ -269,6 +270,39 @@ const pageWord = (pages: number[]) => (pages.length === 1 ? "That page is" : "Th
 
 // ── One document ─────────────────────────────────────────────────────────────
 
+/** Where the reading of a document has got to: a line of words and a bar (a pulse when unknown). */
+function ReadingProgress({
+  title,
+  progress,
+}: {
+  title: string;
+  progress: DocumentInfo["progress"];
+}) {
+  const { text, fraction } = describeProgress(progress);
+  return (
+    <div className="space-y-1.5 pl-[3.25rem]">
+      <p className="text-[12.5px] text-muted tabular-nums">{text}</p>
+      <div
+        role="progressbar"
+        aria-label={`Reading ${title}`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={fraction === null ? undefined : Math.round(fraction * 100)}
+        aria-valuetext={text}
+        className="h-1 overflow-hidden rounded-full bg-surface-2"
+      >
+        <div
+          className={cn(
+            "h-full rounded-full bg-accent transition-[width] duration-700 ease-linear",
+            fraction === null && "w-1/3 animate-pulse",
+          )}
+          style={fraction === null ? undefined : { width: `${Math.max(fraction, 0.02) * 100}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 function Row({
   spaceId,
   document,
@@ -402,6 +436,7 @@ function Row({
             ))}
         </div>
       </div>
+      {reading && <ReadingProgress title={document.title} progress={document.progress} />}
       {failed && document.error && (
         <Notice tone="warn" title="Why it could not be read">
           {document.error}

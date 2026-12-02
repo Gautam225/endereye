@@ -13,7 +13,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 import bm25s
@@ -66,6 +66,12 @@ _STOP = frozenset(STOPWORDS_EN) | {
     "your",
 }
 _WORD = re.compile(r"[a-z0-9_]+")
+
+
+class QueryEmbedder(Protocol):
+    def query_vector(self, text: str) -> tuple[list[float], str]:
+        """The question's vector, and the name of the model that made it."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +238,7 @@ async def _vector_search(
     vector: list[float],
     types: set[str] | None,
     scope: Scope,
+    embedding_model: str | None = None,
 ) -> list[tuple[int, float]]:
     try:
         async with session.begin_nested():  # older pgvector has no iterative scan
@@ -243,6 +250,8 @@ async def _vector_search(
     statement = select(Chunk.id, distance).where(
         Chunk.space_id == space_id, *_conditions(types, scope)
     )
+    if embedding_model is not None:  # only like with like: a question and a chunk made by one model
+        statement = statement.where(Chunk.embedding_model == embedding_model)
     rows = await session.execute(statement.order_by(distance).limit(VECTOR_K))
     return [(row[0], float(row[1])) for row in rows]
 
@@ -322,13 +331,16 @@ async def search(
     space_id: uuid.UUID,
     query: str,
     *,
-    embed_query: Callable[[str], Any],
+    embedder: QueryEmbedder,
     rerank: Callable[[str, list[str]], Any],
     threshold: float,
     types: set[str] | None = None,
     scope: Scope | None = None,
 ) -> SearchResult:
-    """Run every stage. `embed_query` and `rerank` are blocking and run in worker threads."""
+    """Run every stage. `embedder` and `rerank` are blocking and run in worker threads.
+
+    The embedder says which model made the question's vector: the vector stage then only looks at
+    chunks made by that model (chunks not yet re-embedded are still found by the keyword stage)."""
     timings: dict[str, int] = {}
     started = time.perf_counter()
 
@@ -341,10 +353,10 @@ async def search(
     version = int(
         await session.scalar(select(Space.index_version).where(Space.id == space_id)) or 0
     )
-    vector = await anyio.to_thread.run_sync(embed_query, query)
+    vector, made_by = await anyio.to_thread.run_sync(embedder.query_vector, query)
     lap("embed")
     scope = scope or Scope()
-    vector_hits = await _vector_search(session, space_id, vector, types, scope)
+    vector_hits = await _vector_search(session, space_id, vector, types, scope, made_by)
     lap("vector")
     rows = await session.scalars(
         select(Chunk.id).where(Chunk.space_id == space_id, *_conditions(types, scope))

@@ -254,6 +254,10 @@ export interface KnowledgeItem {
   /** Example SQL that no longer runs: why. It is left out of what the AI is shown. */
   check_error: string | null;
   checked_at: string | null;
+  /** Example SQL: answered questions it was shown for, and those whose answer ran it. */
+  shown_count: number;
+  used_count: number;
+  last_used_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -362,7 +366,14 @@ export interface IndexStatus {
   chunks: Record<string, number>;
   documents: number;
   failed_documents: number;
+  /** The model making this space's vectors now. */
   embedding_model: string;
+  /** `local`, or `openrouter` (the text of the space is sent to OpenRouter to embed it). */
+  embedding_provider: "local" | "openrouter";
+  /** Chunks whose vector another model made: only keyword search finds them until moved. */
+  stale_chunks: number;
+  /** False: a database connection of this space keeps its results in, so it stays on this server. */
+  hosted_embeddings: boolean;
   rerank_model: string;
   chunk_tokens: number;
   chunk_overlap_tokens: number;

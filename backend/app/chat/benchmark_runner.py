@@ -69,7 +69,7 @@ async def write_and_run(
     engine: engines.SpaceEngine,
 ) -> Attempt:
     """The assistant's own answer to a question, as SQL and its result."""
-    embedder = await indexing.load_embedder(settings)
+    embedder = await indexing.load_embedder(settings, session, space_id)
     reranker = await indexing.load_reranker(settings)
     built = await build_context(
         session, space_id, question, embedder=embedder, reranker=reranker, settings=settings

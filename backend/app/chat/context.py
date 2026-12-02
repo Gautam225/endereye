@@ -102,6 +102,7 @@ class BuiltContext:
     # [{"tag", "document_id", "title", "page", "text"}]
     citations: list[dict[str, Any]] = field(default_factory=list)
     retrieval_ms: int = 0
+    space_id: uuid.UUID | None = None
 
 
 def normalise_sql(sql: str) -> str:
@@ -204,7 +205,7 @@ async def build_context(
         session,
         space_id,
         question,
-        embed_query=embedder.embed_query,
+        embedder=embedder,
         rerank=reranker.score,
         threshold=settings.rerank_threshold,
         scope=scope,
@@ -253,7 +254,10 @@ async def build_context(
     default_names = {d.name for d in context.default_filters}
 
     built = BuiltContext(
-        context, [t.name for t in tables], retrieval_ms=sum(result.timings_ms.values())
+        context,
+        [t.name for t in tables],
+        retrieval_ms=sum(result.timings_ms.values()),
+        space_id=space_id,
     )
     doc_passages: list[retrieval.Passage] = []
     for passage in result.passages:
@@ -399,7 +403,7 @@ async def _cover_missing_documents(
             session,
             space_id,
             question,
-            embed_query=embedder.embed_query,
+            embedder=embedder,
             rerank=reranker.score,
             threshold=settings.rerank_threshold,
             types={"document"},

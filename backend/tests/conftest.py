@@ -16,6 +16,8 @@ TEST_DATABASE = os.environ.get("TEST_POSTGRES_DB", "eye_of_ender_test")
 # database. Environment variables win over .env, so the app, Alembic, and every fixture
 # below use the test database.
 os.environ["APP_ENV"] = "test"
+# Whatever the developer's .env says, tests embed on this machine: no network, no real keys.
+os.environ["EMBEDDING_PROVIDER"] = "local"
 os.environ["DATABASE_URL"] = (
     load_settings().sqlalchemy_url.set(database=TEST_DATABASE).render_as_string(hide_password=False)
 )

@@ -63,6 +63,7 @@ from app.llm.gateway import LLMGateway
 from app.llm.types import LLMResult
 from app.schemas.chat import MessageOut
 from app.services import engines, indexing, notifications
+from app.services import knowledge as knowledge_service
 from app.services.conversations import NEW_CHAT, title_from
 
 logger = logging.getLogger(__name__)
@@ -540,7 +541,7 @@ async def _run(
 
     # 2. Retrieve.
     yield stage("retrieving")
-    embedder = await indexing.load_embedder(settings)
+    embedder = await indexing.load_embedder(settings, session, space_id)
     reranker = await indexing.load_reranker(settings)
     built = await build_context(
         session,
@@ -912,6 +913,10 @@ async def _finish_with_rows(
     if title and await _retitle(session, message, title):
         yield "title", {"title": title}
 
+    if built.space_id is not None:
+        await knowledge_service.record_example_use(
+            session, built.space_id, [e.sql for e in built.context.examples], sql
+        )
     await turn.finish(
         MessageStatus.OK if count else MessageStatus.EMPTY,
         sql=sql,

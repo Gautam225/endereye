@@ -27,7 +27,7 @@ def test_upgrade_to_head_is_repeatable(settings: Settings) -> None:
     command.upgrade(config, "head")
     command.upgrade(config, "head")  # running twice must be a no-op
 
-    assert asyncio.run(_fetch(settings, "SELECT version_num FROM alembic_version")) == ["0036"]
+    assert asyncio.run(_fetch(settings, "SELECT version_num FROM alembic_version")) == ["0038"]
     extensions = asyncio.run(_fetch(settings, "SELECT extname FROM pg_extension"))
     assert {"vector", "pg_trgm"} <= set(extensions)
     tables = asyncio.run(_fetch(settings, "SELECT tablename FROM pg_tables"))

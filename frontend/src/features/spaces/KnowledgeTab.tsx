@@ -22,7 +22,7 @@ import {
   useSuggestions,
   useUpdateKnowledge,
 } from "./queries";
-import { brokenExamples, recheckSummary } from "./examples";
+import { brokenExamples, recheckSummary, usageSummary } from "./examples";
 import { ExpressionsCard } from "./ExpressionsCard";
 import { ResultTable } from "./ResultTable";
 import type { KnowledgeItem, KnowledgeKind, KnowledgeSuggestion, Space } from "./types";
@@ -531,6 +531,11 @@ function ItemRow({
         </pre>
       )}
       {item.note && <p className="text-[12.5px] text-subtle">{item.note}</p>}
+      {sql && !item.check_error && (
+        <p className="text-[12.5px] text-subtle">
+          {usageSummary(item, item.last_used_at ? timeAgo(item.last_used_at) : null)}
+        </p>
+      )}
       {item.check_error && (
         <Notice tone="warn" title="This SQL no longer runs, so the AI is not shown it">
           {item.check_error}

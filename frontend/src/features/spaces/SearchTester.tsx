@@ -1,5 +1,5 @@
 import { ChevronDown, DatabaseZap, RefreshCw, Search } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card, CardHeader } from "../../components/ui/Card";
@@ -9,7 +9,8 @@ import { Badge } from "../../components/ui/Status";
 import { asApiError } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { count } from "../../lib/format";
-import { useIndexStatus, useRebuildIndex, useSearchTest } from "./queries";
+import { embeddingPlace, staleSummary, type EmbeddingPlace } from "./embeddings";
+import { useIndexStatus, useRebuildIndex, useReembedIndex, useSearchTest } from "./queries";
 import type { SearchHit, SearchPassage } from "./types";
 
 const TYPE_LABEL: Record<string, string> = {
@@ -78,14 +79,33 @@ export function SearchTester({ spaceId }: { spaceId: string }) {
   );
 }
 
+const PLACE_TEXT: Record<EmbeddingPlace, string> = {
+  local: "Searched with a model on this server",
+  hosted: "Searched with a hosted model: this space's text is sent to OpenRouter to embed it",
+  kept: "Kept on this server: a database this space uses does not share its results with the AI",
+};
+
 function IndexLine({ spaceId }: { spaceId: string }) {
-  const status = useIndexStatus(spaceId);
+  const [moving, setMoving] = useState(false);
+  const status = useIndexStatus(spaceId, moving);
   const rebuild = useRebuildIndex(spaceId);
+  const reembed = useReembedIndex(spaceId);
+  const waiting = status.data?.stale_chunks ?? 0;
+
+  // Look again every couple of seconds while pieces are being moved, for at most two minutes.
+  useEffect(() => {
+    if (!moving) return;
+    const stop = setTimeout(() => setMoving(false), 120_000);
+    return () => clearTimeout(stop);
+  }, [moving]);
+
   if (!status.data) return null;
   const parts = Object.entries(status.data.chunks)
     .map(([type, n]) => `${count(n)} ${(TYPE_LABEL[type] ?? type).toLowerCase()}`)
     .join(" · ");
   const failure = rebuild.error ? asApiError(rebuild.error).message : null;
+  const place = embeddingPlace(status.data);
+  const summary = staleSummary(waiting);
 
   return (
     <div className="space-y-2">
@@ -106,6 +126,36 @@ function IndexLine({ spaceId }: { spaceId: string }) {
           Rebuild
         </Button>
       </div>
+      <p className="flex flex-wrap items-center gap-2 text-[12.5px] text-muted">
+        <Badge tone={place === "hosted" ? "warn" : "ok"}>
+          {place === "hosted" ? "Hosted" : "On this server"}
+        </Badge>
+        <span>
+          {PLACE_TEXT[place]} ({status.data.embedding_model}).
+        </span>
+      </p>
+      {summary && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-muted">
+          <span role="status">{summary}</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={reembed.isPending || moving}
+            disabled={moving}
+            onClick={() =>
+              reembed.mutate(undefined, { onSuccess: (result) => setMoving(result.started) })
+            }
+            title="Make these vectors again with the current model, from the text already stored. Nothing is read from your files again."
+          >
+            Move to {status.data.embedding_model}
+          </Button>
+        </div>
+      )}
+      {reembed.error && (
+        <Notice tone="error" title="Could not start">
+          {asApiError(reembed.error).message}
+        </Notice>
+      )}
       {rebuild.data && (
         <p role="status" className="text-[12.5px] text-muted">
           {rebuild.data.added + rebuild.data.updated + rebuild.data.removed === 0

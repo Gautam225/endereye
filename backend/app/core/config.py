@@ -217,6 +217,16 @@ class Settings(BaseSettings):
 
     # Knowledge search (Step 6). Models run locally on the CPU.
     embedding_model: str = "BAAI/bge-small-en-v1.5"  # 384 dimensions; changing it needs a migration
+    # Where vectors are made. "local": the model above, on this CPU. "openrouter": a hosted model
+    # (much faster on a CPU-only server) that receives the text it embeds: see docs. Vectors from
+    # two different models cannot be compared, so after changing this, rebuild the search index.
+    embedding_provider: Literal["local", "openrouter"] = "local"
+    openrouter_embedding_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+    embedding_batch_size: int = Field(default=32, ge=1, le=256)  # texts per request
+    embedding_concurrency: int = Field(default=4, ge=1, le=16)  # requests in flight at once
+    embedding_timeout_seconds: float = Field(default=60, gt=0)  # per request
+    # A chat question waits at most this long for its hosted vector, then uses the local model.
+    embedding_query_timeout_seconds: float = Field(default=8, gt=0)
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     # Model files are cached here, a short path on purpose (see docs/ROADMAP.md, Step 6)
     models_dir: Path = Path("data/models")

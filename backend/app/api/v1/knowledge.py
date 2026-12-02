@@ -29,6 +29,7 @@ from app.schemas.knowledge import (
     KnowledgeUpdate,
     RebuildOut,
     RecheckOut,
+    ReembedOut,
     RestoreRequest,
     SearchOut,
     SuggestionApprove,
@@ -456,6 +457,26 @@ async def rebuild_index(
     """Re-read the schema, items and documents. Use it after changing a model or chunk setting."""
     access = await spaces.get_access(session, user, space_id, edit=True)
     return await service.rebuild(session, access.space.id, settings)
+
+
+@router.post("/index/reembed", response_model=ReembedOut)
+async def reembed_index(
+    request: Request,
+    space_id: uuid.UUID,
+    user: CurrentUser,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> ReembedOut:
+    """Make every vector with the current embedding model, from the stored text (no file is read
+    again). Runs in the background; the index status shows how many are left."""
+    access = await spaces.get_access(session, user, space_id, edit=True)
+    return await service.start_reembed(
+        session,
+        request.app.state.sessionmaker,
+        request.app.state.index_tasks,
+        access.space.id,
+        settings,
+    )
 
 
 @router.get("/search", response_model=SearchOut)

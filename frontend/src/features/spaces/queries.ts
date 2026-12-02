@@ -514,10 +514,23 @@ export function useRereadDocument(spaceId: string) {
   });
 }
 
-export function useIndexStatus(spaceId: string) {
+/** `watch`: look again every few seconds (while chunks are being moved to another model). */
+export function useIndexStatus(spaceId: string, watch = false) {
   return useQuery({
     queryKey: index(spaceId),
     queryFn: () => apiGet<IndexStatus>(`/spaces/${spaceId}/index`),
+    // while watching, and only until nothing is waiting any more
+    refetchInterval: (query) => (watch && (query.state.data?.stale_chunks ?? 1) > 0 ? 2000 : false),
+  });
+}
+
+/** Make every vector of the space with the current embedding model, from the stored text. */
+export function useReembedIndex(spaceId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiSend<{ stale: number; started: boolean }>("POST", `/spaces/${spaceId}/index/reembed`),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: index(spaceId) }),
   });
 }
 

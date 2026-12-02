@@ -29,6 +29,7 @@ from app.schemas.knowledge import (
     PassageOut,
     RebuildOut,
     RecheckOut,
+    ReembedOut,
     SearchHit,
     SearchOut,
     SuggestionApprove,
@@ -171,6 +172,43 @@ async def recheck_examples(
     if changed:
         await indexing.items_changed(session, space_id, settings)
     return RecheckOut(checked=checked, broken=broken)
+
+
+async def record_example_use(
+    session: AsyncSession, space_id: uuid.UUID, shown: list[str], ran: str
+) -> None:
+    """After an answer: count each example SQL the AI was shown, and the one whose SQL ran.
+
+    Matching is on the SQL text (the same rule as the Trusted mark), so it needs no ids in the
+    search index. Counting never breaks an answer: a failure is logged and skipped.
+    """
+    if not shown:
+        return
+    try:
+        items = await session.scalars(
+            select(KnowledgeItem).where(
+                KnowledgeItem.space_id == space_id,
+                KnowledgeItem.kind == "example_sql",
+                KnowledgeItem.status == "active",
+            )
+        )
+        now = datetime.now(UTC)
+        for item in items:
+            if not any(_same_sql(item.body, sql) for sql in shown):
+                continue
+            values: dict[str, object] = {"shown_count": KnowledgeItem.shown_count + 1}
+            if _same_sql(item.body, ran):
+                values |= {"used_count": KnowledgeItem.used_count + 1, "last_used_at": now}
+            await session.execute(
+                update(KnowledgeItem)
+                .where(KnowledgeItem.id == item.id)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        logger.warning("could not count example use", exc_info=True)
 
 
 # ── Suggested examples (proposed by people who cannot edit, approved by editors) ──────────
@@ -554,12 +592,48 @@ async def status(session: AsyncSession, space_id: uuid.UUID, settings: Settings)
         chunks=counts,
         documents=len(documents),
         failed_documents=sum(d.status == DocumentStatus.FAILED.value for d in documents),
-        embedding_model=settings.embedding_model,
+        embedding_model=await indexing.space_embedding_model(session, space_id, settings),
+        hosted_embeddings=await indexing.hosted_allowed(session, space_id),
+        embedding_provider=settings.embedding_provider,
+        stale_chunks=await indexing.count_stale_chunks(session, space_id, settings),
         rerank_model=settings.rerank_model,
         chunk_tokens=settings.chunk_tokens,
         chunk_overlap_tokens=settings.chunk_overlap_tokens,
         document_parser=settings.document_parser,
     )
+
+
+_reembedding: set[uuid.UUID] = set()  # spaces being re-embedded right now
+
+
+async def start_reembed(
+    session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tasks: set[asyncio.Task],
+    space_id: uuid.UUID,
+    settings: Settings,
+) -> ReembedOut:
+    """Move every chunk of the space to the current embedding model, in the background (the
+    request ends at once; the status shows `stale_chunks` going down)."""
+    stale = await indexing.count_stale_chunks(session, space_id, settings)
+    if stale == 0 or space_id in _reembedding:
+        return ReembedOut(stale=stale, started=False)
+    _reembedding.add(space_id)
+
+    async def work() -> None:
+        try:
+            async with sessionmaker() as own:
+                moved = await indexing.reembed_space(own, space_id, settings)
+                logger.info("re-embedded %s chunks of space %s", moved, space_id)
+        except Exception:
+            logger.exception("Could not re-embed space %s", space_id)
+        finally:
+            _reembedding.discard(space_id)
+
+    task = asyncio.create_task(work())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return ReembedOut(stale=stale, started=True)
 
 
 async def rebuild(session: AsyncSession, space_id: uuid.UUID, settings: Settings) -> RebuildOut:
@@ -570,13 +644,13 @@ async def rebuild(session: AsyncSession, space_id: uuid.UUID, settings: Settings
 async def search(
     session: AsyncSession, access: SpaceAccess, query: str, settings: Settings
 ) -> SearchOut:
-    embedder = await indexing.load_embedder(settings)
+    embedder = await indexing.load_embedder(settings, session, access.space.id)
     reranker = await indexing.load_reranker(settings)
     result = await retrieval.search(
         session,
         access.space.id,
         query,
-        embed_query=embedder.embed_query,
+        embedder=embedder,
         rerank=functools.partial(_rerank, reranker),
         threshold=settings.rerank_threshold,
     )

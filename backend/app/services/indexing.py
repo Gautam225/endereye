@@ -14,13 +14,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.db.models import (
     Chunk,
     ChunkType,
+    DbConnection,
     Document,
     DocumentStatus,
     KnowledgeItem,
@@ -33,9 +34,11 @@ from app.db.models import (
 from app.rag import cards
 from app.rag.cards import ChunkSpec
 from app.rag.chunking import Splitter
+from app.rag.constants import EMBEDDING_DIM
 from app.rag.models import Embedder, ModelConfig, Reranker, get_embedder, get_reranker
 from app.rag.ocr import OcrOptions
 from app.rag.parsing import Progress, read_document
+from app.rag.remote import RemoteConfig
 from app.services.spaces import in_thread
 
 logger = logging.getLogger(__name__)
@@ -65,17 +68,60 @@ class SyncCounts:
 # ── Models ───────────────────────────────────────────────────────────────────
 
 
-def model_config(settings: Settings) -> ModelConfig:
+def model_config(settings: Settings, *, hosted: bool = True) -> ModelConfig:
+    """The models in use. `hosted=False` is the local model only (spaces that keep data in)."""
     models_dir = settings.models_dir
     if not models_dir.is_absolute():
         from app.core.config import PROJECT_ROOT
 
         models_dir = PROJECT_ROOT / models_dir
-    return ModelConfig(settings.embedding_model, settings.rerank_model, models_dir)
+    remote = None
+    if hosted and settings.embedding_provider == "openrouter":
+        remote = RemoteConfig(
+            query_budget=settings.embedding_query_timeout_seconds,
+            base_url=settings.openrouter_base_url,
+            model=settings.openrouter_embedding_model,
+            api_keys=tuple(key.get_secret_value() for key in settings.openrouter_api_keys),
+            dimensions=EMBEDDING_DIM,
+            batch_size=settings.embedding_batch_size,
+            concurrency=settings.embedding_concurrency,
+            timeout=settings.embedding_timeout_seconds,
+            cooldown=settings.llm_rate_limit_cooldown_seconds,
+            app_name=settings.app_name,
+        )
+    return ModelConfig(settings.embedding_model, settings.rerank_model, models_dir, remote)
 
 
-async def load_embedder(settings: Settings) -> Embedder:
-    return await in_thread(get_embedder, model_config(settings))
+async def hosted_allowed(session: AsyncSession, space_id: uuid.UUID) -> bool:
+    """May this space's text be sent to a hosted embedding model? Not when a database connection
+    it uses keeps its results from the AI service: a space built on data its owner wants kept in
+    stays on the local model, with its documents and notes."""
+    blocked = await session.scalar(
+        select(func.count())
+        .select_from(SpaceTable)
+        .join(DbConnection, DbConnection.id == SpaceTable.connection_id)
+        .where(SpaceTable.space_id == space_id, DbConnection.share_results_with_ai.is_(False))
+    )
+    return not blocked
+
+
+async def load_embedder(
+    settings: Settings, session: AsyncSession | None = None, space_id: uuid.UUID | None = None
+) -> Embedder:
+    """The embedder for a space. Without a session and space, the one for the deployment."""
+    hosted = True
+    if session is not None and space_id is not None:
+        hosted = await hosted_allowed(session, space_id)
+    return await in_thread(get_embedder, model_config(settings, hosted=hosted))
+
+
+async def space_embedding_model(
+    session: AsyncSession, space_id: uuid.UUID, settings: Settings
+) -> str:
+    """The model this space's vectors should come from, with the current settings."""
+    if settings.embedding_provider == "openrouter" and await hosted_allowed(session, space_id):
+        return settings.openrouter_embedding_model
+    return settings.embedding_model
 
 
 async def load_reranker(settings: Settings) -> Reranker:
@@ -105,26 +151,37 @@ async def sync_chunks(
     conversation_id: uuid.UUID | None = None,
 ) -> SyncCounts:
     """Make the stored chunks of these types (optionally of one source) equal `specs`."""
-    query = select(Chunk.id, Chunk.source_key, Chunk.position, Chunk.content_hash).where(
-        Chunk.space_id == space_id, Chunk.source_type.in_(types)
-    )
+    query = select(
+        Chunk.id, Chunk.source_key, Chunk.position, Chunk.content_hash, Chunk.embedding_model
+    ).where(Chunk.space_id == space_id, Chunk.source_type.in_(types))
     if source_key is not None:
         query = query.where(Chunk.source_key == source_key)
-    existing = {(row[1], row[2]): (row[0], row[3]) for row in await session.execute(query)}
+    existing = {(row[1], row[2]): (row[0], row[3], row[4]) for row in await session.execute(query)}
     wanted = {(spec.source_key, spec.position): spec for spec in specs}
 
-    removed = [chunk_id for key, (chunk_id, _) in existing.items() if key not in wanted]
+    removed = [chunk_id for key, (chunk_id, _, _) in existing.items() if key not in wanted]
+    # Unchanged text keeps its vector, unless some other model made it. The local model counts as
+    # current beside a hosted one: it makes the vectors while the hosted one is down, and the
+    # re-embed job moves those later, so a save does not redo them on a slow CPU.
+    current = {embedder.model_name} | (
+        {embedder.fallback.model_name} if embedder.fallback else set()
+    )
     changed = [
         spec
         for key, spec in wanted.items()
-        if key not in existing or existing[key][1] != spec.content_hash
+        if key not in existing
+        or existing[key][1] != spec.content_hash
+        or existing[key][2] not in current
     ]
     if not removed and not changed:
         return SyncCounts()
 
-    vectors = (
-        await in_thread(embedder.embed, [spec.embed_text for spec in changed]) if changed else []
-    )
+    made_by = embedder.model_name
+    vectors: list[list[float]] = []
+    if changed:
+        vectors, made_by = await in_thread(
+            embedder.embed_tagged, [spec.embed_text for spec in changed]
+        )
     if removed:
         await session.execute(delete(Chunk).where(Chunk.id.in_(removed)))
     added = updated = 0
@@ -137,6 +194,7 @@ async def sync_chunks(
             "meta": spec.meta,
             "content_hash": spec.content_hash,
             "embedding": vector,
+            "embedding_model": made_by,
             "conversation_id": conversation_id,
         }
         found = existing.get((spec.source_key, spec.position))
@@ -224,7 +282,7 @@ async def load_schema(
 async def reindex_schema(
     session: AsyncSession, space_id: uuid.UUID, settings: Settings
 ) -> SyncCounts:
-    embedder = await load_embedder(settings)
+    embedder = await load_embedder(settings, session, space_id)
     tables, joins = await load_schema(session, space_id)
     specs = cards.schema_chunks(tables, joins, make_splitter(embedder, settings))
     return await sync_chunks(session, space_id, specs, types=SCHEMA_TYPES, embedder=embedder)
@@ -233,7 +291,7 @@ async def reindex_schema(
 async def reindex_items(
     session: AsyncSession, space_id: uuid.UUID, settings: Settings
 ) -> SyncCounts:
-    embedder = await load_embedder(settings)
+    embedder = await load_embedder(settings, session, space_id)
     items = await session.scalars(
         select(KnowledgeItem)
         .where(KnowledgeItem.space_id == space_id, KnowledgeItem.status == "active")
@@ -332,7 +390,7 @@ async def index_document(
 ) -> SyncCounts:
     """Parse a stored document into Markdown, chunk it, and index it. Marks failure on it. While
     it works, how far it has got is saved on the document for the library to show."""
-    embedder = await load_embedder(settings)
+    embedder = await load_embedder(settings, session, document.space_id)
     document_id = document.id  # read now: a rollback below expires the document
     progress = Progress()
     publisher = asyncio.create_task(
@@ -400,6 +458,67 @@ async def remove_document(session: AsyncSession, document: Document) -> None:
         .where(Space.id == document.space_id)
         .values(index_version=Space.index_version + 1)
     )
+
+
+async def count_stale_chunks(session: AsyncSession, space_id: uuid.UUID, settings: Settings) -> int:
+    """Chunks whose vector was made by a model other than the one this space should use."""
+    return int(
+        await session.scalar(
+            select(func.count()).where(
+                Chunk.space_id == space_id,
+                Chunk.embedding_model != await space_embedding_model(session, space_id, settings),
+            )
+        )
+        or 0
+    )
+
+
+REEMBED_BATCH = 128
+
+
+async def reembed_space(session: AsyncSession, space_id: uuid.UUID, settings: Settings) -> int:
+    """Make every chunk's vector with the active model, from the text already stored: nothing is
+    read from the files again, so a big PDF is not OCRed a second time.
+
+    Done in batches, each saved as it goes: a stop (a restart, a provider outage) loses nothing,
+    and running it again carries on with what is left. Until a chunk is moved, search still
+    finds it by its words. Returns how many chunks were moved."""
+    embedder = await load_embedder(settings, session, space_id)
+    model = embedder.model_name
+    moved = 0
+    while True:
+        rows = (
+            await session.execute(
+                select(Chunk.id, Chunk.header, Chunk.text)
+                .where(Chunk.space_id == space_id, Chunk.embedding_model != model)
+                .order_by(Chunk.id)
+                .limit(REEMBED_BATCH)
+            )
+        ).all()
+        if not rows:
+            break
+        vectors, made_by = await in_thread(
+            embedder.embed_tagged, [f"{row[1]}\n{row[2]}" for row in rows]
+        )
+        if made_by != model:
+            # The hosted model is down and the local one answered: moving chunks to it would not
+            # get them any closer to `model`, and would loop. Stop; run it again later.
+            logger.warning("Re-embed of space %s paused: %s is not available", space_id, model)
+            break
+        for (chunk_id, _, _), vector in zip(rows, vectors, strict=True):
+            await session.execute(
+                update(Chunk)
+                .where(Chunk.id == chunk_id)
+                .values(embedding=vector, embedding_model=model)
+            )
+        await session.commit()
+        moved += len(rows)
+    if moved:
+        await session.execute(
+            update(Space).where(Space.id == space_id).values(index_version=Space.index_version + 1)
+        )
+        await session.commit()
+    return moved
 
 
 async def rebuild(session: AsyncSession, space_id: uuid.UUID, settings: Settings) -> SyncCounts:

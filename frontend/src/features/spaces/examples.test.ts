@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { brokenExamples, recheckSummary } from "./examples";
+import { brokenExamples, recheckSummary, usageSummary } from "./examples";
+
+describe("usageSummary", () => {
+  it("says how much an example has been used", () => {
+    expect(usageSummary({ shown_count: 0, used_count: 0 }, null)).toBe("Not used yet");
+    expect(usageSummary({ shown_count: 1, used_count: 0 }, null)).toBe(
+      "Shown 1 time, never run as is",
+    );
+    expect(usageSummary({ shown_count: 4, used_count: 1 }, "2 days ago")).toBe(
+      "Shown 4 times, run as is 1 time · last 2 days ago",
+    );
+  });
+});
 
 describe("brokenExamples", () => {
   it("counts only example queries that no longer run", () => {

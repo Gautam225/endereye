@@ -93,6 +93,9 @@ class KnowledgeOut(BaseModel):
     note: str
     check_error: str | None = None  # example SQL that no longer runs: why (it is not used)
     checked_at: datetime | None = None
+    shown_count: int = 0  # example SQL: answered questions it was shown for
+    used_count: int = 0  # ... and those whose answer ran this SQL
+    last_used_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -299,11 +302,21 @@ class IndexStatus(BaseModel):
     chunks: dict[str, int]  # by type: table, column, instruction, ...
     documents: int
     failed_documents: int
-    embedding_model: str
+    embedding_model: str  # the model making vectors now
+    embedding_provider: str = "local"  # local, or openrouter (text is sent out)
+    # false: this space keeps its text on the local model, because a connection it uses keeps its
+    # results from the AI service
+    hosted_embeddings: bool = True
+    stale_chunks: int = 0  # chunks whose vector another model made: re-embed to move them
     rerank_model: str
     chunk_tokens: int
     chunk_overlap_tokens: int
     document_parser: str
+
+
+class ReembedOut(BaseModel):
+    stale: int  # chunks still to move to the current embedding model
+    started: bool  # false: nothing to do, or a re-embed of this space is already running
 
 
 class RebuildOut(BaseModel):
